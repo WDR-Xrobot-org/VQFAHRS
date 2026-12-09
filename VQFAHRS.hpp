@@ -13,12 +13,14 @@ depends: []
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <string>
 
 #include "libxr.hpp"
 #include "ramfs.hpp"
 #include "thread.hpp"
 #include "transform.hpp"
+#include "vqf_imu_types.hpp"
 
 /**
  * @brief 基于 VQF 算法的六轴 IMU 姿态解算模块，发布四元数和欧拉角。
@@ -46,6 +48,10 @@ class VQFAHRS
     float tau_acc;                          ///< 加速度计低通滤波时间常数 [s]
     uint32_t task_stack_depth;              ///< 线程栈深 Thread stack depth
     const char* command_name = "ahrs";      ///< RamFS 命令名，同一目录下须唯一。
+    wdr_imu::DtSource dt_source = wdr_imu::DtSource::MEASURED;
+    float nominal_period_s = 0.001f;  ///< 名义步长及实测步长钳制基准，单位 s。
+    const char* output_topic_name = "";       ///< 公共姿态 Topic，空串停用。
+    const char* diagnostics_topic_name = "";  ///< 公共融合诊断 Topic，空串停用。
   };
 
   /**
@@ -64,28 +70,30 @@ class VQFAHRS
    * @param param 构造参数。
    *              Construction parameters.
    */
-  VQFAHRS(LibXR::RamFS& ramfs,
-          const Param& param = {.gyro_topic_name = "imu_gyro",
-                                .accl_topic_name = "imu_accl",
-                                .quaternion_topic_name = "ahrs_quaternion",
-                                .euler_topic_name = "ahrs_euler",
-                                .accl_in_g = true,
-                                .tau_acc = 3.0f,
-                                .task_stack_depth = 2048,
-                                .command_name = "ahrs"})
+  explicit VQFAHRS(LibXR::RamFS& ramfs)
+      : VQFAHRS(ramfs, Param{.gyro_topic_name = "imu_gyro",
+                            .accl_topic_name = "imu_accl",
+                            .quaternion_topic_name = "ahrs_quaternion",
+                            .euler_topic_name = "ahrs_euler",
+                            .accl_in_g = true,
+                            .tau_acc = 3.0f,
+                            .task_stack_depth = 2048})
+  {
+  }
+
+  VQFAHRS(LibXR::RamFS& ramfs, const Param& param)
       : param_(param),
         gyro_topic_name_(param.gyro_topic_name),
         accl_topic_name_(param.accl_topic_name),
-        quaternion_topic_(LibXR::Topic::CreateTopic<decltype(quaternion_)>(
-            param.quaternion_topic_name)),
-        euler_topic_(
-            LibXR::Topic::CreateTopic<decltype(euler_)>(param.euler_topic_name)),
         cmd_file_(LibXR::RamFS::CreateFile(param.command_name, CommandFunc, this))
   {
-    gyr_ts_ = 0.001f;
-    acc_ts_ = gyr_ts_;
-    gyr_ts_locked_ = false;
-    acc_ts_locked_ = false;
+    REQUIRE(std::isfinite(param_.nominal_period_s) && param_.nominal_period_s > 0.0f);
+    RegisterTopic<LibXR::Quaternion<float>>(quaternion_topic_, param.quaternion_topic_name);
+    RegisterTopic<LibXR::EulerAngle<float>>(euler_topic_, param.euler_topic_name);
+    RegisterTopic<wdr_imu::Attitude>(output_topic_, param.output_topic_name);
+    RegisterTopic<wdr_imu::DmFusionDiagnostics>(diagnostics_topic_,
+                                               param.diagnostics_topic_name);
+    gyr_ts_ = acc_ts_ = param_.nominal_period_s;
     Setup();
 
     ramfs.Add(cmd_file_);
@@ -142,10 +150,7 @@ class VQFAHRS
         has_new_accl = true;
       }
 
-      ahrs->Update(imu_timestamp, has_new_accl, accl_timestamp);
-
-      ahrs->quaternion_topic_.Publish(ahrs->quaternion_, imu_timestamp);
-      ahrs->euler_topic_.Publish(ahrs->euler_, imu_timestamp);
+      ahrs->ProcessFrame(imu_timestamp, has_new_accl, accl_timestamp);
     }
   }
 
@@ -154,81 +159,43 @@ class VQFAHRS
    *        Update the quaternion and Euler angles from the latest gyroscope and
    *        accelerometer data.
    *
-   * @param imu_timestamp 陀螺仪消息时间戳，相邻两次之差为 dt，第一次 dt 为 0。
+   * @param imu_timestamp 陀螺仪时间戳，实测步长首拍使用名义周期。
    * @param has_new_accl 本次是否收到新的加速度计数据（默认 true）。
    * @param accl_timestamp 加速度计消息时间戳（默认与陀螺仪时间戳一致）。
    */
   void Update(LibXR::MicrosecondTimestamp imu_timestamp, bool has_new_accl = true,
               LibXR::MicrosecondTimestamp accl_timestamp = 0)
   {
-    if (this->time_initialized_)
+    bool gyro_dt_clamped = false;
+    dt_ = SampleDt(imu_timestamp, last_time_, gyro_dt_clamped);
+    last_time_ = imu_timestamp;
+    if (std::fabs(dt_ - gyr_ts_) > gyr_ts_ * 0.1f)
     {
-      this->dt_ = (imu_timestamp - this->last_time_).ToSecondf();
+      AdaptGyrTs(dt_);
     }
-    else
-    {
-      this->dt_ = 0.0f;
-      this->time_initialized_ = true;
-    }
-    this->last_time_ = imu_timestamp;
+    const float gyro[3]{gyro_.x(), gyro_.y(), gyro_.z()};
+    UpdateGyr(gyro, dt_);
 
-    if (this->dt_ > 0.0f && this->dt_ < 0.5f)
-    {
-      if (!gyr_ts_locked_)
-      {
-        gyr_ts_ = this->dt_;
-        gyr_ts_locked_ = true;
-        if (!acc_ts_locked_)
-        {
-          acc_ts_ = this->dt_;
-        }
-        Setup();
-      }
-      else if (std::fabs(this->dt_ - gyr_ts_) > gyr_ts_ * 0.1f)
-      {
-        AdaptGyrTs(this->dt_);
-      }
-
-      const float gyr[3] = {this->gyro_.x(), this->gyro_.y(), this->gyro_.z()};
-      UpdateGyr(gyr, this->dt_);
-    }
-
+    bool accel_dt_clamped = false;
     if (has_new_accl)
     {
-      LibXR::MicrosecondTimestamp eff_acc_ts =
-          (accl_timestamp != 0) ? accl_timestamp : imu_timestamp;
-      float acc_dt = 0.0f;
-      if (this->acc_time_initialized_)
+      const float scale = param_.accl_in_g ? kGravity : 1.0f;
+      const float accel[3]{accl_.x() * scale, accl_.y() * scale, accl_.z() * scale};
+      if (!(accel[0] == 0.0f && accel[1] == 0.0f && accel[2] == 0.0f))
       {
-        acc_dt = (eff_acc_ts - this->last_acc_time_).ToSecondf();
-      }
-      else
-      {
-        this->acc_time_initialized_ = true;
-      }
-      this->last_acc_time_ = eff_acc_ts;
-
-      if (acc_dt > 0.0f && acc_dt < 0.5f)
-      {
-        if (!acc_ts_locked_)
+        const auto stamp = accl_timestamp == 0 ? imu_timestamp : accl_timestamp;
+        const float accel_dt = SampleDt(stamp, last_acc_time_, accel_dt_clamped);
+        last_acc_time_ = stamp;
+        if (std::fabs(accel_dt - acc_ts_) > acc_ts_ * 0.1f)
         {
-          acc_ts_ = acc_dt;
-          acc_ts_locked_ = true;
-          Setup();
+          AdaptAccTs(accel_dt);
         }
-        else if (std::fabs(acc_dt - acc_ts_) > acc_ts_ * 0.1f)
-        {
-          AdaptAccTs(acc_dt);
-        }
+        UpdateAcc(accel);
       }
-
-      float scale = param_.accl_in_g ? kGravity : 1.0f;
-      const float acc[3] = {this->accl_.x() * scale, this->accl_.y() * scale,
-                            this->accl_.z() * scale};
-      if (!(acc[0] == 0.0f && acc[1] == 0.0f && acc[2] == 0.0f))
-      {
-        UpdateAcc(acc);
-      }
+    }
+    if (gyro_dt_clamped || accel_dt_clamped)
+    {
+      ++diagnostics_.dt_clamped;
     }
 
     float q6d[4];
@@ -248,6 +215,7 @@ class VQFAHRS
   {
     QuatSetToIdentity(gyr_quat_);
     QuatSetToIdentity(acc_quat_);
+    yaw_initialized_ = false;
 
     last_acc_lp_[0] = 0.0f;
     last_acc_lp_[1] = 0.0f;
@@ -335,6 +303,138 @@ class VQFAHRS
   static constexpr float kRestFilterTau = 0.5f;         ///< 静止检测低通时间常数 [s]
   static constexpr float kRestThGyr = 2.0f;             ///< 静止检测陀螺仪阈值 [deg/s]
   static constexpr float kRestThAcc = 0.5f;             ///< 静止检测加速度计阈值 [m/s^2]
+
+  template <typename T>
+  static void RegisterTopic(std::optional<LibXR::Topic>& topic, const char* name)
+  {
+    if (name && name[0] != '\0')
+    {
+      topic.emplace(LibXR::Topic::FindOrCreate<T>(name));
+    }
+  }
+
+  float SampleDt(LibXR::MicrosecondTimestamp stamp,
+                 LibXR::MicrosecondTimestamp previous, bool& clamped) const
+  {
+    if (param_.dt_source == wdr_imu::DtSource::FIXED || previous == 0 ||
+        stamp <= previous)
+    {
+      return param_.nominal_period_s;
+    }
+    return wdr_imu::clamp_dt((stamp - previous).ToSecondf(), param_.nominal_period_s,
+                             clamped);
+  }
+
+  void ProcessFrame(LibXR::MicrosecondTimestamp stamp, bool has_new_accl,
+                    LibXR::MicrosecondTimestamp accl_stamp)
+  {
+    const auto stamp_us = static_cast<uint64_t>(stamp);
+    diagnostics_.last_input_us = stamp_us;
+
+    if (output_topic_)
+    {
+      // 公共姿态的角速度和运动加速度必须来自同拍采样。独立旧 Topic 仍支持异频输入。
+      if (!has_new_accl || accl_stamp != stamp)
+      {
+        ++diagnostics_.unpaired;
+        PublishDiagnostics(stamp, true);
+        return;
+      }
+      if (stamp_us == 0 || stamp_us <= diagnostics_.last_output_us ||
+          !wdr_imu::finite_sample({{accl_.x(), accl_.y(), accl_.z()},
+                                    {gyro_.x(), gyro_.y(), gyro_.z()}, stamp_us}))
+      {
+        ++diagnostics_.rejected;
+        PublishDiagnostics(stamp, true);
+        return;
+      }
+    }
+
+    const auto prior_clamped = diagnostics_.dt_clamped;
+    Update(stamp, has_new_accl, accl_stamp);
+    if (output_topic_)
+    {
+      wdr_imu::Attitude attitude{};
+      if (!FillAttitude(stamp_us, attitude))
+      {
+        ++diagnostics_.rejected;
+        PublishDiagnostics(stamp, true);
+        return;
+      }
+      attitude.sequence = diagnostics_.updates + 1;
+      output_topic_->Publish(attitude, stamp);
+      diagnostics_.last_output_us = stamp_us;
+    }
+    if (quaternion_topic_)
+    {
+      quaternion_topic_->Publish(quaternion_, stamp);
+    }
+    if (euler_topic_)
+    {
+      euler_topic_->Publish(euler_, stamp);
+    }
+    ++diagnostics_.updates;
+    PublishDiagnostics(stamp, diagnostics_.dt_clamped != prior_clamped);
+  }
+
+  bool FillAttitude(uint64_t stamp_us, wdr_imu::Attitude& out)
+  {
+    auto& q = out.quaternion;
+    GetQuat6D(q);
+    out.roll = euler_.Roll();
+    out.pitch = euler_.Pitch();
+    out.yaw = euler_.Yaw();
+    const float scale = param_.accl_in_g ? kGravity : 1.0f;
+    for (unsigned i = 0; i < 3; ++i)
+    {
+      out.gyro[i] = gyro_[i] - bias_[i];
+      out.accel[i] = accl_[i] * scale;
+    }
+
+    // VQF 四元数将机体系旋转到导航系，重力沿导航系 +Z。
+    QuatRotate(q, out.accel, out.motion_accel_n);
+    out.motion_accel_n[2] -= kGravity;
+    const float inverse[4]{q[0], -q[1], -q[2], -q[3]};
+    QuatRotate(inverse, out.motion_accel_n, out.motion_accel_b);
+
+    if (!std::isfinite(out.roll) || !std::isfinite(out.pitch) ||
+        !std::isfinite(out.yaw) ||
+        !std::all_of(q, q + 4, [](float value) { return std::isfinite(value); }) ||
+        !wdr_imu::finite_sample({{out.accel[0], out.accel[1], out.accel[2]},
+                                  {out.gyro[0], out.gyro[1], out.gyro[2]}, stamp_us}))
+    {
+      return false;
+    }
+
+    if (yaw_initialized_)
+    {
+      yaw_total_ += std::remainder(out.yaw - last_yaw_, 2.0f * kPi);
+    }
+    else
+    {
+      yaw_total_ = out.yaw;
+      yaw_initialized_ = true;
+    }
+    last_yaw_ = out.yaw;
+    out.yaw_total = yaw_total_;
+    out.time_us = stamp_us;
+    out.stable = GetRestDetected();
+    out.converged = true;
+    return true;
+  }
+
+  void PublishDiagnostics(LibXR::MicrosecondTimestamp stamp, bool changed)
+  {
+    const auto stamp_us = static_cast<uint64_t>(stamp);
+    if (diagnostics_topic_ &&
+        (changed || last_diagnostics_us_ == 0 ||
+         (stamp_us >= last_diagnostics_us_ &&
+          stamp_us - last_diagnostics_us_ >= wdr_imu::IMU_DIAGNOSTICS_PERIOD_US)))
+    {
+      diagnostics_topic_->Publish(diagnostics_, stamp);
+      last_diagnostics_us_ = stamp_us;
+    }
+  }
 
   static inline float Square(float x) { return x * x; }
 
@@ -970,18 +1070,23 @@ class VQFAHRS
   const char* gyro_topic_name_;
   const char* accl_topic_name_;
 
-  LibXR::Topic quaternion_topic_;
-  LibXR::Topic euler_topic_;
+  std::optional<LibXR::Topic> quaternion_topic_;
+  std::optional<LibXR::Topic> euler_topic_;
+  std::optional<LibXR::Topic> output_topic_;
+  std::optional<LibXR::Topic> diagnostics_topic_;
 
   LibXR::Quaternion<float> quaternion_;
   LibXR::EulerAngle<float> euler_;
-  Eigen::Matrix<float, 3, 1> accl_, gyro_;
+  Eigen::Matrix<float, 3, 1> accl_{0.0f, 0.0f, 0.0f};
+  Eigen::Matrix<float, 3, 1> gyro_{0.0f, 0.0f, 0.0f};
 
   LibXR::MicrosecondTimestamp last_time_ = 0;
-  bool time_initialized_ = false;
   LibXR::MicrosecondTimestamp last_acc_time_ = 0;
-  bool acc_time_initialized_ = false;
   float dt_ = 0.0f;
+  wdr_imu::DmFusionDiagnostics diagnostics_{};
+  uint64_t last_diagnostics_us_{};
+  float last_yaw_{}, yaw_total_{};
+  bool yaw_initialized_{};
 
   LibXR::Thread thread_;
   LibXR::RamFS::File cmd_file_;
@@ -989,8 +1094,6 @@ class VQFAHRS
   // VQF coefficients
   float gyr_ts_ = 0.001f;
   float acc_ts_ = 0.001f;
-  bool gyr_ts_locked_ = false;
-  bool acc_ts_locked_ = false;
   double acc_lp_b_[3]{};
   double acc_lp_a_[2]{};
   double rest_gyr_lp_b_[3]{};

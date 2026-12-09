@@ -1,0 +1,22 @@
+cmake_minimum_required(VERSION 3.16)
+project(vqf_ahrs_tests LANGUAGES C CXX)
+enable_testing()
+set(LIBXR_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../../../../Middlewares/Third_Party/LibXR"
+    CACHE PATH "Path to an initialized LibXR checkout")
+set(LIBXR_SYSTEM linux)
+set(LIBXR_DRIVER linux)
+set(LIBXR_DEFAULT_SCALAR float)
+add_subdirectory("${LIBXR_SOURCE_DIR}" libxr)
+add_executable(vqf_ahrs_tests test_vqf_ahrs.cpp)
+target_include_directories(vqf_ahrs_tests PRIVATE ..)
+target_link_libraries(vqf_ahrs_tests PRIVATE xr)
+target_compile_options(vqf_ahrs_tests PRIVATE -UNDEBUG)
+set(wdr_modules "${CMAKE_CURRENT_LIST_DIR}/../..")
+if(EXISTS "${wdr_modules}/ESKF/eskf_imu_types.hpp" AND
+   EXISTS "${wdr_modules}/AttitudeEkf/imu_types.hpp")
+  target_include_directories(vqf_ahrs_tests PRIVATE "${wdr_modules}"
+    "${wdr_modules}/AttitudeEkf/tests/stubs")
+  target_compile_definitions(vqf_ahrs_tests PRIVATE VQF_TEST_SHARED_HEADERS)
+endif()
+add_test(NAME vqf_ahrs_topics COMMAND vqf_ahrs_tests)
+set_tests_properties(vqf_ahrs_topics PROPERTIES TIMEOUT 30)
