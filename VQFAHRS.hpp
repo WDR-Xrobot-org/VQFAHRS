@@ -283,9 +283,9 @@ class VQFAHRS
   }
 
  private:
-  static constexpr float kPi = 3.14159265358979323846f;
+  static constexpr float kPi = static_cast<float>(LibXR::PI);
   static constexpr float kSqrt2 = 1.41421356237309504880f;
-  static constexpr float kGravity = 9.80665f;
+  static constexpr float kGravity = static_cast<float>(LibXR::STANDARD_GRAVITY);
   static constexpr float kEps = 1.1920929e-7f;
   static constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 
@@ -1004,8 +1004,8 @@ class VQFAHRS
         LibXR::Thread::Sleep(10000);
         float yaw = ahrs->euler_.Yaw();
 
-        LibXR::STDIO::Printf<"Zero offset:%f°/min\r\n">((yaw - start_yaw) / M_PI *
-                                                        180.0f * 6.0f);
+        LibXR::STDIO::Printf<"Zero offset:%f°/min\r\n">(
+            (yaw - start_yaw) / static_cast<float>(LibXR::PI) * 180.0f * 6.0f);
       }
       else if (strcmp(argv[1], "bias") == 0)
       {
